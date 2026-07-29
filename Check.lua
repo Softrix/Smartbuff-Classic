@@ -507,9 +507,15 @@ function SMARTBUFF_SyncBuffTimer(unit, grp, cBuff)
   if (d and d > 0 and buff) then
     local t = GetTime();
     local ret, _, _, timeleft = SMARTBUFF_CheckUnitBuffs(unit, buff, cBuff.Type, cBuff.Links, cBuff.Chain);
-    if (ret == nil and timeleft ~= nil) then
+    if (ret ~= nil) then
+      -- The unit has neither this buff nor an equivalent one, so any timer we still hold
+      -- for it is stale and must not be used as a remaining time later on.
+      if (SG.cBuffTimer[grp] and SG.cBuffTimer[grp][buff]) then
+        SG.cBuffTimer[grp][buff] = nil;
+      end
+    elseif (timeleft ~= nil) then
       if (not SG.cBuffTimer[grp]) then SG.cBuffTimer[grp] = { } end
-      st = SG.Round(t - d + timeleft, 2);
+      local st = SG.Round(t - d + timeleft, 2);
       if (not SG.cBuffTimer[grp][buff] or (SG.cBuffTimer[grp][buff] and SG.cBuffTimer[grp][buff] ~= st)) then
         SG.cBuffTimer[grp][buff] = st;
         if (timeleft > 60) then
@@ -1163,16 +1169,12 @@ function SMARTBUFF_BuffUnit(unit, subgroup, mode, spell)
                 if (charges == nil) then charges = -1; end
                 if (charges > 1) then cBuff.CanCharge = true; end
                   if (unit ~= "target" and buff == nil and cBuff.DurationS >= 1 and rbTime > 0) then
-                  if (SMARTBUFF_IsPlayer(unit)) then
-                    if (SG.cBuffTimer[unit] ~= nil and SG.cBuffTimer[unit][buffnS] ~= nil) then
-                      local tbt = cBuff.DurationS - (time - SG.cBuffTimer[unit][buffnS]);
-                        if type(bt) ~= "number" then
-                            bt = 0
-                        end
-                      if (not bt or bt - tbt > rbTime) then
-                        bt = tbt;
-                      end
-                    end
+                  -- A time read from the aura itself is authoritative; the internal timers
+                  -- are only a fallback for auras we cannot read. Those timers go stale as
+                  -- soon as the aura is replaced by an equivalent one (a Mark of the Wild
+                  -- timer keeps counting down while Gift of the Wild is the aura actually
+                  -- applied) and must never override the aura.
+                  if (type(bt) == "number") then
                     bufftarget = nil;
                   elseif (SG.cBuffTimer[unit] ~= nil and SG.cBuffTimer[unit][buffnS] ~= nil) then
                     bt = cBuff.DurationS - (time - SG.cBuffTimer[unit][buffnS]);
@@ -1650,28 +1652,63 @@ function SMARTBUFF_CheckUnitBuffs(unit, buffN, buffT, buffL, buffC)
     return defBuff, nil, nil, nil, nil;
   end
 
-  -- Check linked buffs
+  local checkLinks = false;
   if (buffL) then
     if (not SG.O.LinkSelfBuffCheck and buffT == SMARTBUFF_CONST_SELF) then
       -- Do not check linked self buffs
     elseif (not SG.O.LinkGrpBuffCheck and buffT == SMARTBUFF_CONST_GROUP) then
       -- Do not check linked group buffs
     else
-      for n, v in pairs(buffL) do
-        if (v and v ~= defBuff) then
-          SMARTBUFF_AddMsgD("Check linked buff ("..uname.."): "..v);
-          buff, icon, count, _, duration, timeleft, caster = UnitBuffByBuffName(unit, v);
-          if (buff) then
-            timeleft = timeleft - GetTime();
-            if (timeleft <= 0) then
-                timeleft = time;
-            end
-            SMARTBUFF_AddMsgD("Linked buff found: "..buff..", "..timeleft..", "..icon);
-            return nil, n, defBuff, timeleft, count;
+      checkLinks = true;
+    end
+  end
+
+  -- Check the default buff and all linked buffs, then report the one that lasts longest.
+  -- Linked buffs are alternatives providing the same effect, so the unit stays covered
+  -- until the last of them runs out. Reporting the first match instead would let a short
+  -- linked buff (e.g. a 2 min Blessing of Kings) mask a long one (a 47 min Gift of the
+  -- Wild) and trigger an immediate rebuff.
+  local bestIdx = nil;
+  local bestName = nil;
+  local bestTimeLeft = nil;
+  local bestCount = nil;
+
+  if (defBuff) then
+    SMARTBUFF_AddMsgD("Check default buff ("..uname.."): "..defBuff);
+    buff, icon, count, _, duration, timeleft, caster = UnitBuffByBuffName(unit, defBuff);
+    if (buff) then
+      timeleft = timeleft - time;
+      if (timeleft <= 0) then
+        timeleft = time;
+      end
+      if (SMARTBUFF_IsPlayer(caster)) then
+        SMARTBUFF_UpdateBuffDuration(defBuff, duration);
+      end
+      bestIdx, bestName, bestTimeLeft, bestCount = 0, defBuff, timeleft, count;
+    end
+  end
+
+  if (checkLinks) then
+    for n, v in pairs(buffL) do
+      if (v and v ~= defBuff) then
+        SMARTBUFF_AddMsgD("Check linked buff ("..uname.."): "..v);
+        buff, icon, count, _, duration, timeleft, caster = UnitBuffByBuffName(unit, v);
+        if (buff) then
+          timeleft = timeleft - time;
+          if (timeleft <= 0) then
+            timeleft = time;
+          end
+          if (not bestTimeLeft or timeleft > bestTimeLeft) then
+            bestIdx, bestName, bestTimeLeft, bestCount = n, v, timeleft, count;
           end
         end
       end
     end
+  end
+
+  if (bestTimeLeft) then
+    SMARTBUFF_AddMsgD("Buff found ("..uname.."): "..bestName..", "..string.format("%.0f", bestTimeLeft));
+    return nil, bestIdx, defBuff, bestTimeLeft, bestCount;
   end
 
   -- Check chained buffs (group buffs only: AI/AB, MotW/GotW, etc.).
@@ -1680,80 +1717,30 @@ function SMARTBUFF_CheckUnitBuffs(unit, buffN, buffT, buffL, buffC)
   if (defBuff and buffC and #buffC > 1 and buffT ~= SMARTBUFF_CONST_SELF) then
     local t = SG.B[SG.CS()].Order;
     if (t and #t > 1) then
-      --SMARTBUFF_AddMsgD("Check chained buff ("..uname.."): "..defBuff);
+      local needDefBuff = false;
       for i = 1, #t, 1 do
         if (t[i] and SG.tfind(buffC, t[i])) then
           v = SG.GetBuffSettings(t[i]);
           if (v and v.EnableS) then
             local b, tl, im = SMARTBUFF_CheckBuff(unit, t[i]);
             if (b and im) then
-              --SMARTBUFF_AddMsgD("Chained buff found: "..t[i]..", "..tl);
-              if (SMARTBUFF_CheckBuffLink(unit, t[i], v.Type, v.Links)) then
-                return nil, i, defBuff, tl, -1;
-              end
+              SMARTBUFF_AddMsgD("Chained buff found: "..t[i]..", "..string.format("%.0f", tl));
+              return nil, i, defBuff, tl, -1;
             elseif (not b and t[i] == defBuff) then
-              return defBuff, nil, nil, nil, nil;
+              -- Keep scanning: another buff of the chain may still cover this unit
+              needDefBuff = true;
             end
           end
         end
       end
+      if (needDefBuff) then
+        return defBuff, nil, nil, nil, nil;
+      end
     end
   end
 
-  -- Check default buff
-  if (defBuff) then
-    SMARTBUFF_AddMsgD("Check default buff ("..uname.."): "..defBuff);
-    buff, icon, count, _, duration, timeleft, caster = UnitBuffByBuffName(unit, defBuff);
-    if (buff) then
-      timeleft = timeleft - GetTime();
-      if (timeleft <= 0) then
-        timeleft = time;
-      end
-      if (SMARTBUFF_IsPlayer(caster)) then
-        SMARTBUFF_UpdateBuffDuration(defBuff, duration);
-      end
-      SMARTBUFF_AddMsgD("Default buff found: "..buff..", "..timeleft..", "..icon);
-      return nil, 0, defBuff, timeleft, count;
-    end
-  end
   -- Buff not found, return default buff
   return defBuff, nil, nil, nil, nil;
-end
-
--- SMARTBUFF_CheckBuffLink
--- Returns true if the unit has any linked buff from buffL (respects link options).
--- Parameters:
---   unit    (string)  Unit token
---   defBuff (string)  Primary buff being checked
---   buffT   (number)  Buff type constant
---   buffL   (table)   Linked buff name list
--- Returns:
---   (boolean)
-function SMARTBUFF_CheckBuffLink(unit, defBuff, buffT, buffL)
-  if (not unit or not defBuff or not buffL) then return false; end
-  if (not SG.O.LinkSelfBuffCheck and buffT == SMARTBUFF_CONST_SELF) then
-    return false;
-  end
-  if (not SG.O.LinkGrpBuffCheck and buffT == SMARTBUFF_CONST_GROUP) then
-    return false;
-  end
-  local now = GetTime();
-  local uname = UnitName(unit) or "?";
-  for _, linkBuff in pairs(buffL) do
-    if (linkBuff and linkBuff ~= defBuff) then
-      SMARTBUFF_AddMsgD("Check linked buff ("..uname.."): "..linkBuff);
-      local buff, icon, _, _, _, expiration = UnitBuffByBuffName(unit, linkBuff);
-      if (buff) then
-        local timeleft = expiration and (expiration - now) or 0;
-        if (timeleft <= 0) then
-          timeleft = now;
-        end
-        SMARTBUFF_AddMsgD("Linked buff found: "..buff..", "..timeleft..", "..tostring(icon));
-        return true;
-      end
-    end
-  end
-  return false;
 end
 
 -- SMARTBUFF_UnitEligibleForGroupBuff (local)
@@ -1906,35 +1893,6 @@ function SMARTBUFF_SelectChainBuffForUnit(unit, subgroup, buffName, chain, cBuff
   end
 
   return buffName;
-end
-
--- SMARTBUFF_CheckBuffChain
--- Scans chain alternatives; returns nil if another enabled chain buff is present.
--- Parameters:
---   unit  (string)  Unit token
---   buff  (string)  Buff name being checked
---   chain (table)   Chained buff names
--- Returns:
---   (string|nil)  Original buff when castable
---   or nil, index, buff, timeleft, charges when a chain buff blocks casting
-function SMARTBUFF_CheckBuffChain(unit, buff, chain)
-  local i;
-  if (buff and chain and #chain > 1) then
-    local t = SG.B[SG.CS()].Order;
-    if (t and #t > 1) then
-      SMARTBUFF_AddMsgD("Check chained buff: "..buff);
-      for i = 1, #t, 1 do
-        if (t[i] and t[i] ~= buff and SG.tfind(chain, t[i])) then
-          local b, tl, im = SMARTBUFF_CheckBuff(unit, t[i], true);
-          if (b and im) then
-            SMARTBUFF_AddMsgD("Chained buff found: "..t[i]);
-            return nil, i, buff, tl, -1;
-          end
-        end
-      end
-    end
-  end
-  return buff;
 end
 
 -- SMARTBUFF_UpdateBuffDuration

@@ -19,10 +19,10 @@
 
 local SG = SMARTBUFF_GLOBALS;
 
-SMARTBUFF_DATE          = "190726";
+SMARTBUFF_DATE          = "290726";
 
-SMARTBUFF_VERSION       = "r70."..SMARTBUFF_DATE;
-SMARTBUFF_VERSIONNR     = 70
+SMARTBUFF_VERSION       = "r71."..SMARTBUFF_DATE;
+SMARTBUFF_VERSIONNR     = 71
 SMARTBUFF_TITLE         = "SmartBuff";
 SMARTBUFF_SUBTITLE      = "Supports you in casting buffs";
 SMARTBUFF_DESC          = "Cast the most important buffs on you, your tanks, party/raid members/pets";

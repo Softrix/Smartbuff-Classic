@@ -1,6 +1,6 @@
 ## Interface: 11508, 20506
 ## Title: |TInterface\Addons\Smartbuff\Icons\IconEnabled:0|t SmartBuff |cffffffff(Classic)|r
-## Version: 69.110726
+## Version: 71.290726
 ## Author: |cff20d2ffCodermik & Aeldra|r (EU-Proudmoore)
 ## Contributing Author: |cff20d2ffSpeedwaystar & MrWizard
 ## Notes: Automatically cast buffs on yourself, your party or raid members and their pets. Use /sbm for the options menu.
